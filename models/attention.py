@@ -1,37 +1,38 @@
 import jax
 import jax.numpy as jnp
 import equinox
-from typing import Sequence
+from typing import Sequence, Optional
 import einops
 import jax.nn
 
 from models.einsum import Einsum
 import models.lora as lora
+from models.rms_norm import RMSNorm
+from models.config import Config, QueryPreAttnNorm, AttentionType
+
+BIG_NEG = -2.3819763e38
+
 
 def _apply_rope(x, *, positions, max_wavelength=10_000):
-    """Applies RoPE positions [B, L] to x [B, L, H, D]."""
+    """RoPE for [B, T, H, D]."""
     freq_exponents = (2.0 / x.shape[-1]) * jnp.arange(x.shape[-1] // 2, dtype=jnp.float32)
     timescale = max_wavelength**freq_exponents
     radians = positions[..., None] / timescale[None, None, :]
     radians = radians[..., None, :]
-    assert radians.dtype == jnp.float32
-    # radians.shape = [...,L,1,d=D/2]
     sin, cos = jnp.sin(radians), jnp.cos(radians)
     x1, x2 = jnp.split(x, 2, axis=-1)
     res = jnp.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin], axis=-1)
-    assert res.dtype == jnp.float32
-    # The original bigvision impl allows RoPE to upcast to float32. It is then immediately downcast again to the cache
-    # dtype when in inference mode (but not in training mode). I don't think any of this was intentional. Based on the
-    # original DeepMind impl, as well as the widely-used transformers impl, it is ok to always downcast back to bfloat16
-    # here.
     return res.astype(x.dtype)
 
-class Config:
-    width: int = equinox.field(static=True)
-    num_heads: int = equinox.field(static=True)
-    num_kv_heads: int = equinox.field(static=True)
-    head_dim: int = equinox.field(static=True)
-    lora_configs: dict[str, lora.Config] = equinox.field(static=True)
+
+def _create_sliding_mask(positions, window_size):
+    # positions: [B, L]
+    positions_query = einops.rearrange(positions, "b l -> b l 1")      # [B, L, 1]
+    positions_key = einops.rearrange(positions, "b l -> b 1 l")        # [B, 1, L]
+    mask = (positions_key > positions_query - window_size) & (
+        positions_key < positions_query + window_size
+    )
+    return mask
 
 class Attention(equinox.Module):
     configs: Sequence[Config] = equinox.field(static=True)
@@ -42,6 +43,9 @@ class Attention(equinox.Module):
     
     attn_vec_einsum: Einsum = equinox.field(static=False)
     expert_attn_vec_einsums: Sequence[Einsum] = equinox.field(static=False)
+    
+    q_norm: equinox.Module = equinox.field(static=False)
+    k_norm: equinox.Module = equinox.field(static=False)
     
     
     def __init__(self, configs: Sequence[Config]):
@@ -99,7 +103,12 @@ class Attention(equinox.Module):
         self.attn_vec_einsum = attn_vec_einsums.pop(0)
         self.expert_attn_vec_einsums = attn_vec_einsums
         
+        # Initialize QK normalization modules (always use RMS norm)
+        self.q_norm = RMSNorm(configs[0].head_dim)
+        self.k_norm = RMSNorm(configs[0].head_dim)
+        
     def __call__(self, xs, positions, attn_mask, kv_cache):
+        cfg = self.configs[0]  # Use first config for attention parameters
         dtype = next(x.dtype for x in xs if x is not None)
         qkvs = []
         q_einsums = [self.q_einsum, *self.expert_q_einsums]
@@ -112,25 +121,47 @@ class Attention(equinox.Module):
             qkvs.append((q, k, v))
             
         q, k, v = (jnp.concatenate(y, axis=1) for y in zip(*qkvs, strict=True))
+        
+        # QK normalization (always applied)
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+        
+        # RoPE
         q = _apply_rope(q, positions=positions)
-        q *= self.configs[0].head_dim ** -0.5
         k = _apply_rope(k, positions=positions)
-        assert q.dtype == k.dtype == v.dtype == dtype
+        
+        # Scaling
+        if cfg.query_pre_attn_norm == QueryPreAttnNorm.BY_HEAD_DIM:
+            q = q * (cfg.head_dim ** -0.5)
+        elif cfg.query_pre_attn_norm == QueryPreAttnNorm.BY_EMBED_OVER_HEADS:
+            q = q * ((cfg.embed_dim // cfg.num_heads) ** -0.5)
+        else: 
+            raise ValueError(f"Invalid query pre-attention norm: {cfg.query_pre_attn_norm}")
+        
+        # Cache handling
         if kv_cache is not None:
-            cache_k, cache_v = kv_cache
+            cache_k, cache_v = kv_cache[:2]
             k = jnp.concatenate([cache_k, k], axis=1)
             v = jnp.concatenate([cache_v, v], axis=1)
-        q = einops.rearrange(q, "B T (K G) H -> B T K G H", K=self.configs[0].num_kv_heads)
-        logits = jnp.einsum("BTKGH,BSKH->BKGTS", q, k, preferred_element_type=jnp.float32)
-        if attn_mask.shape != (q.shape[0], 1, q.shape[1], k.shape[1]):
-            raise ValueError(
-                f"Attention mask with shape {attn_mask.shape} but shapes for q and k are: {q.shape} and {k.shape}"
-            )
-        big_neg = -2.3819763e38  # See gemma/modules.py
-        masked_logits = jnp.where(attn_mask[:, :, None, :, :], logits, big_neg)
+        
+        # Attention logits
+        group_size = cfg.num_heads // cfg.num_kv_heads
+        q = einops.rearrange(q, "b t (k g) h -> b t k g h", k=cfg.num_kv_heads, g=group_size)
+        logits = einops.einsum(q, k, "b t k g h, b s k h -> b k g t s")
+        
+        # Soft-cap on logits
+        if cfg.attn_logits_soft_cap is not None:
+            logits = jnp.tanh(logits / cfg.attn_logits_soft_cap) * cfg.attn_logits_soft_cap
+        
+        # Sliding mask
+        if cfg.attn_type == AttentionType.LOCAL_SLIDING:
+            sliding_mask = _create_sliding_mask(positions, cfg.sliding_window_size)
+            attn_mask = attn_mask & sliding_mask
+        
+        masked_logits = jnp.where(attn_mask[:, :, None, :], logits, BIG_NEG)
         probs = jax.nn.softmax(masked_logits, axis=-1).astype(dtype)
-        encoded = jnp.einsum("BKGTS,BSKH->BTKGH", probs, v)
-        encoded = einops.rearrange(encoded, "B T K G H -> B T (K G) H")
+        encoded = einops.einsum(probs, v, "b k g t s, b s k h -> b t k g h")
+        encoded = einops.rearrange(encoded, "b t k g h -> b t (k g) h")
         
         out = []
         start = 0

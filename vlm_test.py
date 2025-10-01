@@ -2,6 +2,7 @@ from typing import List
 import urllib.request
 import pathlib
 from PIL import Image
+from tqdm import tqdm
 
 import jax
 import jax.numpy as jnp
@@ -18,16 +19,29 @@ from tokenizer import Tokenizer
 def load_model():
     model_path = pathlib.Path("pt_224.npz")
     if not model_path.exists():
+        print("Downloading model file...")
         with urllib.request.urlopen("https://storage.googleapis.com/vertex-model-garden-paligemma-us/paligemma/pt_224.npz") as f:
+            total_size = int(f.headers.get('Content-Length', 0))
             with open(model_path, "wb") as out:
-                out.write(f.read())
+                with tqdm(total=total_size, unit='B', unit_scale=True, unit_divisor=1024, desc="Downloading model") as pbar:
+                    chunk_size = 1024 * 1024  # 1 MB
+                    while True:
+                        chunk = f.read(chunk_size)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        pbar.update(len(chunk))
+    
+    print("Loading model parameters...")
     with open(model_path, "rb") as f:
         model_params = dict(np.load(f, allow_pickle=True))
     params = flax.traverse_util.unflatten_dict(model_params, sep="/")["params"]
     img_params = params["img"]
     llm_params = params["llm"]
     
+    print("Initializing SigLIP model...")
     siglip_model = siglip.load(img_params)
+    print("Initializing Gemma model...")
     gemma_model = gemma.load(llm_params)
     
     return siglip_model, gemma_model
@@ -90,7 +104,8 @@ if __name__ == "__main__":
     
     suffix_token_ids = []
     
-    for i in range(10):
+    print("Generating text...")
+    for i in tqdm(range(10), desc="Generating tokens", unit="token"):
         attn_mask = make_attn_mask(jax.numpy.ones_like(prefix_mask), prefix_mask == False)
         suffix_tokens_logits, _ = gemma_model([prefix_tokens], positions, attn_mask)
         new_suffix_token_logit = suffix_tokens_logits[0][0, len_prefix_tokens - 1 + i, :]
