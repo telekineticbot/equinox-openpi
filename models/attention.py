@@ -13,14 +13,16 @@ from models.config import Config, QueryPreAttnNorm, AttentionType
 BIG_NEG = -2.3819763e38
 
 
-def _apply_rope(x, *, positions, max_wavelength=10_000):
+def _apply_rope(x, *, positions, base_frequency=10_000, rope_scale_factor=1.0):
     """RoPE for [B, T, H, D]."""
+    # Apply rope_scale_factor to positions
+    scaled_positions = positions * rope_scale_factor
     freq_exponents = (2.0 / x.shape[-1]) * jnp.arange(x.shape[-1] // 2, dtype=jnp.float32)
-    timescale = max_wavelength**freq_exponents
-    radians = positions[..., None] / timescale[None, None, :]
-    radians = radians[..., None, :]
+    timescale = base_frequency**freq_exponents
+    radians = einops.rearrange(scaled_positions, "b t -> b t 1") / einops.rearrange(timescale, "d -> 1 1 d")
+    radians = einops.rearrange(radians, "b t d -> b t 1 d")
     sin, cos = jnp.sin(radians), jnp.cos(radians)
-    x1, x2 = jnp.split(x, 2, axis=-1)
+    x1, x2 = einops.unpack(x, [[x.shape[-1] // 2], [x.shape[-1] // 2]], "b t h *")
     res = jnp.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin], axis=-1)
     return res.astype(x.dtype)
 
@@ -36,6 +38,7 @@ def _create_sliding_mask(positions, window_size):
 
 class Attention(equinox.Module):
     configs: Sequence[Config] = equinox.field(static=True)
+    layer_idx: int = equinox.field(static=False)
     q_einsum: Einsum = equinox.field(static=False)
     kv_einsum: Einsum = equinox.field(static=False)
     expert_q_einsums: Sequence[Einsum] = equinox.field(static=False)
@@ -48,11 +51,12 @@ class Attention(equinox.Module):
     k_norm: equinox.Module = equinox.field(static=False)
     
     
-    def __init__(self, configs: Sequence[Config]):
+    def __init__(self, configs: Sequence[Config], layer_idx: int = 0):
         assert all(config.head_dim == configs[0].head_dim for config in configs)
         assert all(config.num_heads == configs[0].num_heads for config in configs)
         assert all(config.num_kv_heads == configs[0].num_kv_heads for config in configs)
         self.configs = configs
+        self.layer_idx = layer_idx
         q_einsums = []
         kv_einsums = []
         for config in configs:
@@ -126,9 +130,17 @@ class Attention(equinox.Module):
         q = self.q_norm(q)
         k = self.k_norm(k)
         
-        # RoPE
-        q = _apply_rope(q, positions=positions)
-        k = _apply_rope(k, positions=positions)
+        # Determine attention type and base frequency based on layer_idx
+        attn_type = cfg.layer_attention_types[self.layer_idx]
+        
+        if attn_type == AttentionType.LOCAL_SLIDING:
+            base_frequency = cfg.local_base_frequency
+        else:  # GLOBAL
+            base_frequency = cfg.global_base_frequency
+        
+        # RoPE with layer-specific base frequency
+        q = _apply_rope(q, positions=positions, base_frequency=base_frequency, rope_scale_factor=cfg.rope_scale_factor)
+        k = _apply_rope(k, positions=positions, base_frequency=base_frequency, rope_scale_factor=cfg.rope_scale_factor)
         
         # Scaling
         if cfg.query_pre_attn_norm == QueryPreAttnNorm.BY_HEAD_DIM:
@@ -154,7 +166,7 @@ class Attention(equinox.Module):
             logits = jnp.tanh(logits / cfg.attn_logits_soft_cap) * cfg.attn_logits_soft_cap
         
         # Sliding mask
-        if cfg.attn_type == AttentionType.LOCAL_SLIDING:
+        if attn_type == AttentionType.LOCAL_SLIDING:
             sliding_mask = _create_sliding_mask(positions, cfg.sliding_window_size)
             attn_mask = attn_mask & sliding_mask
         

@@ -22,8 +22,12 @@ class Block(equinox.Module):
     attn: Attention = equinox.field(static=False)
     pre_attention_norm: RMSNorm = equinox.field(static=False)
     expert_pre_attention_norms: Sequence[RMSNorm] = equinox.field(static=False)
+    post_attention_norm: RMSNorm = equinox.field(static=False)
+    expert_post_attention_norms: Sequence[RMSNorm] = equinox.field(static=False)
     pre_ffw_norm: RMSNorm = equinox.field(static=False)
     expert_pre_ffw_norms: Sequence[RMSNorm] = equinox.field(static=False)
+    post_ffw_norm: RMSNorm = equinox.field(static=False)
+    expert_post_ffw_norms: Sequence[RMSNorm] = equinox.field(static=False)
     mlp: FeedForward = equinox.field(static=False)
     expert_mlps: Sequence[FeedForward] = equinox.field(static=False)
 
@@ -31,17 +35,22 @@ class Block(equinox.Module):
         self,
         configs: Sequence[Config],
         dropout: float = 0.0,
+        layer_idx: int = 0,
         rng: jax.Array = jax.random.PRNGKey(0),
     ):
         self.drop = equinox.nn.Dropout(dropout) if dropout else equinox.nn.Identity()
-        self.attn = Attention(configs=configs) # duck typing the configs
+        self.attn = Attention(configs=configs, layer_idx=layer_idx)
         
         pre_attention_norms = []
-        mlps = []
+        post_attention_norms = []
         pre_ffw_norms = []
+        post_ffw_norms = []
+        mlps = []
         for config in configs:
             pre_attention_norms.append(RMSNorm(config.width))
+            post_attention_norms.append(RMSNorm(config.width))
             pre_ffw_norms.append(RMSNorm(config.width))
+            post_ffw_norms.append(RMSNorm(config.width))
             rng, key = jax.random.split(rng)
             if config.lora_configs.get("ffn") is not None:
                 mlps.append(lora.FeedForward(
@@ -54,13 +63,18 @@ class Block(equinox.Module):
                 mlps.append(FeedForward(
                     features=config.width,
                     hidden_dim=config.mlp_dim,
+                    transpose_gating_einsum=getattr(config, 'transpose_gating_einsum', False),
                     rng=key,
                 ))
                 
         self.pre_attention_norm = pre_attention_norms.pop(0)
         self.expert_pre_attention_norms = pre_attention_norms
+        self.post_attention_norm = post_attention_norms.pop(0)
+        self.expert_post_attention_norms = post_attention_norms
         self.pre_ffw_norm = pre_ffw_norms.pop(0)
         self.expert_pre_ffw_norms = pre_ffw_norms
+        self.post_ffw_norm = post_ffw_norms.pop(0)
+        self.expert_post_ffw_norms = post_ffw_norms
         self.mlp = mlps.pop(0)
         self.expert_mlps = mlps
         
@@ -110,7 +124,13 @@ class Module(equinox.Module):
             rng=rng,
         )
         rng, key = jax.random.split(rng)
-        self.layers = equinox.filter_vmap(lambda key: Block(configs=configs, dropout=dropout, rng=key))(jax.random.split(key, configs[0].depth))
+        # Create blocks directly
+        layers = []
+        for layer_idx in range(configs[0].depth):
+            rng, key = jax.random.split(rng)
+            block = Block(configs=configs, dropout=dropout, layer_idx=layer_idx, rng=key)
+            layers.append(block)
+        self.layers = equinox_utils.module_stack(layers)
         final_norms = [RMSNorm(config.width) for config in configs]
         self.final_norm = final_norms.pop(0)
         self.expert_final_norms = final_norms
